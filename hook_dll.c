@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <winternl.h>
+#include <wtsapi32.h>
 #include <stdio.h>
 #include "shared.h"
 #include "MinHook.h"
@@ -13,7 +14,41 @@ typedef NTSTATUS (NTAPI *pfnNtQuerySystemInformation)(
     PULONG ReturnLength
 );
 
+typedef BOOL (WINAPI *pfnWTSEnumerateProcessesW)(
+    HANDLE hServer,
+    DWORD Reserved,
+    DWORD Version,
+    PWTS_PROCESS_INFOW *ppProcessInfo,
+    DWORD *pCount
+);
+
+typedef struct _WTS_PROCESS_INFO_EXW {
+    DWORD         SessionId;
+    DWORD         ProcessId;
+    LPWSTR        pProcessName;
+    PSID          pUserSid;
+    DWORD         NumberOfThreads;
+    DWORD         HandleCount;
+    DWORD         PagefileUsage;
+    DWORD         PeakPagefileUsage;
+    DWORD         WorkingSetSize;
+    DWORD         PeakWorkingSetSize;
+    LARGE_INTEGER UserTime;
+    LARGE_INTEGER KernelTime;
+} WTS_PROCESS_INFO_EXW, *PWTS_PROCESS_INFO_EXW;
+
+typedef BOOL (WINAPI *pfnWTSEnumerateProcessesExW)(
+    HANDLE hServer,
+    DWORD *pLevel,
+    DWORD SessionId,
+    LPWSTR *ppBuffer,
+    DWORD *pCount
+);
+
 static pfnNtQuerySystemInformation pOriginalNtQuerySystemInformation = NULL;
+static pfnWTSEnumerateProcessesW pOriginalWTSEnumerateProcessesW = NULL;
+static pfnWTSEnumerateProcessesExW pOriginalWTSEnumerateProcessesExW = NULL;
+
 static HIDER_SHARED_CONFIG *g_pSharedConfig = NULL;
 static HANDLE g_hSharedMemory = NULL;
 
@@ -59,7 +94,6 @@ static BOOL InitSharedMemory(VOID) {
 
     g_hSharedMemory = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, SHARED_MEM_NAME);
     if (g_hSharedMemory == NULL) {
-        // Fallback create if GUI hasn't created yet
         g_hSharedMemory = CreateFileMappingW(
             INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(HIDER_SHARED_CONFIG), SHARED_MEM_NAME
         );
@@ -74,13 +108,26 @@ static BOOL InitSharedMemory(VOID) {
     return (g_pSharedConfig != NULL);
 }
 
+static BOOL StrContainsIC(PCWSTR haystack, PCWSTR needle) {
+    if (!haystack || !needle) return FALSE;
+    if (needle[0] == L'\0') return TRUE;
+
+    WCHAR hLower[256], nLower[256];
+    wcscpy_s(hLower, 256, haystack);
+    wcscpy_s(nLower, 256, needle);
+    _wcslwr_s(hLower, 256);
+    _wcslwr_s(nLower, 256);
+
+    return (wcsstr(hLower, nLower) != NULL);
+}
+
 static BOOL ShouldHideProcess(DWORD pid, PCWSTR imageBuffer) {
     if (!g_pSharedConfig || !g_pSharedConfig->isEnabled) {
         return FALSE;
     }
 
     // Always hide ProcessHiderGUI.exe itself
-    if (imageBuffer != NULL && _wcsicmp(imageBuffer, L"ProcessHiderGUI.exe") == 0) {
+    if (imageBuffer != NULL && StrContainsIC(imageBuffer, L"ProcessHiderGUI")) {
         return TRUE;
     }
     
@@ -93,7 +140,18 @@ static BOOL ShouldHideProcess(DWORD pid, PCWSTR imageBuffer) {
 
     // Check Name matching
     if (g_pSharedConfig->hideByName && imageBuffer != NULL && g_pSharedConfig->targetName[0] != L'\0') {
-        if (_wcsicmp(imageBuffer, g_pSharedConfig->targetName) == 0) {
+        if (StrContainsIC(imageBuffer, g_pSharedConfig->targetName)) {
+            return TRUE;
+        }
+
+        // Strip .exe suffix and check substring
+        WCHAR cleanTarget[MAX_TARGET_NAME];
+        wcscpy_s(cleanTarget, MAX_TARGET_NAME, g_pSharedConfig->targetName);
+        WCHAR *dot = wcsrchr(cleanTarget, L'.');
+        if (dot && _wcsicmp(dot, L".exe") == 0) {
+            *dot = L'\0';
+        }
+        if (cleanTarget[0] != L'\0' && StrContainsIC(imageBuffer, cleanTarget)) {
             return TRUE;
         }
     }
@@ -115,7 +173,6 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
     );
 
     if (SystemInformationClass == SystemProcessInformation && status == 0 && SystemInformation != NULL) {
-        // Ensure shared memory connection is active
         InitSharedMemory();
 
         if (g_pSharedConfig != NULL && g_pSharedConfig->isEnabled) {
@@ -127,7 +184,6 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
                 PCWSTR pName = (pCurr->ImageName.Buffer != NULL) ? pCurr->ImageName.Buffer : L"";
 
                 if (ShouldHideProcess(pid, pName)) {
-                    // Update hidden count statistics
                     g_pSharedConfig->hiddenCountTotal++;
 
                     if (pPrev != NULL) {
@@ -144,7 +200,6 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
                         pCurr = (PMY_SYSTEM_PROCESS_INFORMATION)((PBYTE)pCurr + curOffset);
                         continue;
                     } else {
-                        // First entry match
                         if (pCurr->NextEntryOffset != 0) {
                             PMY_SYSTEM_PROCESS_INFORMATION pEnd = pCurr;
                             while (pEnd->NextEntryOffset != 0) {
@@ -171,26 +226,114 @@ static NTSTATUS NTAPI HookedNtQuerySystemInformation(
     return status;
 }
 
+static BOOL WINAPI HookedWTSEnumerateProcessesW(
+    HANDLE hServer,
+    DWORD Reserved,
+    DWORD Version,
+    PWTS_PROCESS_INFOW *ppProcessInfo,
+    DWORD *pCount
+) {
+    BOOL result = pOriginalWTSEnumerateProcessesW(hServer, Reserved, Version, ppProcessInfo, pCount);
+
+    if (result && ppProcessInfo && *ppProcessInfo && pCount && *pCount > 0) {
+        InitSharedMemory();
+        if (g_pSharedConfig != NULL && g_pSharedConfig->isEnabled) {
+            PWTS_PROCESS_INFOW pList = *ppProcessInfo;
+            DWORD count = *pCount;
+            DWORD writeIdx = 0;
+
+            for (DWORD readIdx = 0; readIdx < count; readIdx++) {
+                DWORD pid = pList[readIdx].ProcessId;
+                PCWSTR pName = pList[readIdx].pProcessName;
+
+                if (ShouldHideProcess(pid, pName)) {
+                    g_pSharedConfig->hiddenCountTotal++;
+                    continue;
+                }
+
+                if (writeIdx != readIdx) {
+                    pList[writeIdx] = pList[readIdx];
+                }
+                writeIdx++;
+            }
+
+            *pCount = writeIdx;
+        }
+    }
+
+    return result;
+}
+
+static BOOL WINAPI HookedWTSEnumerateProcessesExW(
+    HANDLE hServer,
+    DWORD *pLevel,
+    DWORD SessionId,
+    LPWSTR *ppBuffer,
+    DWORD *pCount
+) {
+    BOOL result = pOriginalWTSEnumerateProcessesExW(hServer, pLevel, SessionId, ppBuffer, pCount);
+
+    if (result && ppBuffer && *ppBuffer && pCount && *pCount > 0 && pLevel && *pLevel == 1) {
+        InitSharedMemory();
+        if (g_pSharedConfig != NULL && g_pSharedConfig->isEnabled) {
+            PWTS_PROCESS_INFO_EXW pList = (PWTS_PROCESS_INFO_EXW)*ppBuffer;
+            DWORD count = *pCount;
+            DWORD writeIdx = 0;
+
+            for (DWORD readIdx = 0; readIdx < count; readIdx++) {
+                DWORD pid = pList[readIdx].ProcessId;
+                PCWSTR pName = pList[readIdx].pProcessName;
+
+                if (ShouldHideProcess(pid, pName)) {
+                    g_pSharedConfig->hiddenCountTotal++;
+                    continue;
+                }
+
+                if (writeIdx != readIdx) {
+                    pList[writeIdx] = pList[readIdx];
+                }
+                writeIdx++;
+            }
+
+            *pCount = writeIdx;
+        }
+    }
+
+    return result;
+}
+
 static BOOL InstallHook(VOID) {
     if (MH_Initialize() != MH_OK) {
         return FALSE;
     }
 
+    // 1. Hook NtQuerySystemInformation in ntdll.dll
     HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-    if (hNtdll == NULL) {
-        return FALSE;
+    if (hNtdll) {
+        pfnNtQuerySystemInformation pNtQuery = (pfnNtQuerySystemInformation)GetProcAddress(hNtdll, "NtQuerySystemInformation");
+        if (pNtQuery) {
+            MH_CreateHook(pNtQuery, (LPVOID)&HookedNtQuerySystemInformation, (LPVOID*)&pOriginalNtQuerySystemInformation);
+        }
     }
 
-    pfnNtQuerySystemInformation pNtQuery = (pfnNtQuerySystemInformation)GetProcAddress(hNtdll, "NtQuerySystemInformation");
-    if (pNtQuery == NULL) {
-        return FALSE;
+    // 2. Hook WTSEnumerateProcessesW in wtsapi32.dll
+    HMODULE hWts = GetModuleHandleW(L"wtsapi32.dll");
+    if (!hWts) {
+        hWts = LoadLibraryW(L"wtsapi32.dll");
+    }
+    if (hWts) {
+        pfnWTSEnumerateProcessesW pWtsEnum = (pfnWTSEnumerateProcessesW)GetProcAddress(hWts, "WTSEnumerateProcessesW");
+        if (pWtsEnum) {
+            MH_CreateHook(pWtsEnum, (LPVOID)&HookedWTSEnumerateProcessesW, (LPVOID*)&pOriginalWTSEnumerateProcessesW);
+        }
+
+        pfnWTSEnumerateProcessesExW pWtsEnumEx = (pfnWTSEnumerateProcessesExW)GetProcAddress(hWts, "WTSEnumerateProcessesExW");
+        if (pWtsEnumEx) {
+            MH_CreateHook(pWtsEnumEx, (LPVOID)&HookedWTSEnumerateProcessesExW, (LPVOID*)&pOriginalWTSEnumerateProcessesExW);
+        }
     }
 
-    if (MH_CreateHook(pNtQuery, (LPVOID)&HookedNtQuerySystemInformation, (LPVOID*)&pOriginalNtQuerySystemInformation) != MH_OK) {
-        return FALSE;
-    }
-
-    if (MH_EnableHook(pNtQuery) != MH_OK) {
+    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
         return FALSE;
     }
 
