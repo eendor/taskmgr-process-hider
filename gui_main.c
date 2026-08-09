@@ -78,18 +78,13 @@ static BOOL InitSharedMemoryController(VOID) {
             g_hSharedMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(HIDER_SHARED_CONFIG)
         );
         if (g_pConfig != NULL) {
-            // Default settings: target ProcessHiderGUI executable by default
+            // Default settings: target notepad.exe by default
             if (g_pConfig->targetName[0] == L'\0') {
-                WCHAR selfPath[MAX_PATH];
-                GetModuleFileNameW(NULL, selfPath, MAX_PATH);
-                WCHAR *selfName = wcsrchr(selfPath, L'\\');
-                if (selfName) selfName++; else selfName = L"ProcessHiderGUI.exe";
-
-                wcscpy_s(g_pConfig->targetName, MAX_TARGET_NAME, selfName);
+                wcscpy_s(g_pConfig->targetName, MAX_TARGET_NAME, L"notepad.exe");
                 g_pConfig->hideByName = TRUE;
                 g_pConfig->hideByPid = FALSE;
                 g_pConfig->isEnabled = TRUE;
-                g_pConfig->targetPid = GetCurrentProcessId();
+                g_pConfig->targetPid = 0;
             }
             return TRUE;
         }
@@ -237,16 +232,13 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_hRadName = CreateWindowW(L"BUTTON", L"Hide by Image Name:", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 30, 180, 170, 22, hWnd, (HMENU)IDC_RAD_HIDE_NAME, NULL, NULL);
             SendMessageW(g_hRadName, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
-            WCHAR defaultPidStr[32];
-            swprintf(defaultPidStr, 32, L"%lu", GetCurrentProcessId());
-
-            g_hEditTargetName = CreateWindowW(L"EDIT", L"ProcessHiderGUI.exe", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 205, 178, 180, 24, hWnd, (HMENU)IDC_EDIT_TARGET_NAME, NULL, NULL);
+            g_hEditTargetName = CreateWindowW(L"EDIT", L"notepad.exe", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 205, 178, 180, 24, hWnd, (HMENU)IDC_EDIT_TARGET_NAME, NULL, NULL);
             SendMessageW(g_hEditTargetName, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
             g_hRadPid = CreateWindowW(L"BUTTON", L"Hide by PID:", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 410, 180, 110, 22, hWnd, (HMENU)IDC_RAD_HIDE_PID, NULL, NULL);
             SendMessageW(g_hRadPid, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
-            g_hEditTargetPid = CreateWindowW(L"EDIT", defaultPidStr, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, 525, 178, 120, 24, hWnd, (HMENU)IDC_EDIT_TARGET_PID, NULL, NULL);
+            g_hEditTargetPid = CreateWindowW(L"EDIT", L"0", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, 525, 178, 120, 24, hWnd, (HMENU)IDC_EDIT_TARGET_PID, NULL, NULL);
             SendMessageW(g_hEditTargetPid, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
             g_hChkEnable = CreateWindowW(L"BUTTON", L"Enable Process Hiding Filter", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 30, 225, 230, 24, hWnd, (HMENU)IDC_CHK_ENABLE, NULL, NULL);
@@ -303,6 +295,17 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             PopulateProcessList(NULL);
             LogMessage(L"Process Hider GUI initialized.");
             LogMessage(L"Hook DLL Path: %s", g_dllFullPath);
+
+            // Auto-inject on startup if Task Manager is running
+            DWORD taskmgrPid = FindProcessIdByName(L"taskmgr.exe");
+            if (taskmgrPid != 0) {
+                if (!IsDllInjected(taskmgrPid, L"hook_dll.dll")) {
+                    WCHAR errBuf[512] = {0};
+                    if (InjectDllToProcess(taskmgrPid, g_dllFullPath, errBuf, 512)) {
+                        LogMessage(L"Auto-injected hook DLL into Task Manager on startup.");
+                    }
+                }
+            }
 
             SetTimer(hWnd, IDC_TIMER_STATUS, 1000, NULL);
             UpdateStatusUI();
@@ -402,7 +405,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
         }
 
-        case WM_DESTROY:
+        case WM_DESTROY: {
+            DWORD taskmgrPid = FindProcessIdByName(L"taskmgr.exe");
+            if (taskmgrPid != 0 && IsDllInjected(taskmgrPid, L"hook_dll.dll")) {
+                WCHAR errBuf[512] = {0};
+                EjectDllFromProcess(taskmgrPid, L"hook_dll.dll", errBuf, 512);
+            }
             KillTimer(hWnd, IDC_TIMER_STATUS);
             if (g_pConfig) UnmapViewOfFile(g_pConfig);
             if (g_hSharedMap) CloseHandle(g_hSharedMap);
@@ -413,6 +421,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_hFontHeader) DeleteObject(g_hFontHeader);
             PostQuitMessage(0);
             break;
+        }
 
         default:
             return DefWindowProcW(hWnd, msg, wParam, lParam);

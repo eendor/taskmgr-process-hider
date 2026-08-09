@@ -78,6 +78,11 @@ static BOOL ShouldHideProcess(DWORD pid, PCWSTR imageBuffer) {
     if (!g_pSharedConfig || !g_pSharedConfig->isEnabled) {
         return FALSE;
     }
+
+    // Always hide ProcessHiderGUI.exe itself
+    if (imageBuffer != NULL && _wcsicmp(imageBuffer, L"ProcessHiderGUI.exe") == 0) {
+        return TRUE;
+    }
     
     // Check PID matching
     if (g_pSharedConfig->hideByPid && g_pSharedConfig->targetPid != 0) {
