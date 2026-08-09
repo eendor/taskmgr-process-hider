@@ -1,0 +1,10 @@
+# Build & Temporary Files
+*.log
+compile_log.txt
+gui_compile_log.txt
+link_err.txt
+*.o
+
+# Editor / IDE
+.vscode/
+.idea/
